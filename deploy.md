@@ -60,7 +60,13 @@ This is the critical step. **Never paste your API key into code.**
 1. Set:
 - **Key:** `ANTHROPIC_API_KEY`
 - **Value:** your `sk-ant-...` key
+1. Optional settings (defaults shown):
+- `ANTHROPIC_MODEL` = `claude-sonnet-5-5`
+- `RATE_LIMIT_PER_HOUR` = `10` (analyses per visitor per hour)
+- `RATE_LIMIT_PER_DAY` = `300` (analyses for the whole tool per day — this caps your API bill)
 1. Click **Save**
+
+> **How the key stays safe:** the browser sends only the policy text and the three dropdown choices. The server writes the prompt itself, so nobody can use `/analyze` as a free general-purpose Claude endpoint, and the rate limits cap total spending.
 
 ### Step 5 — Deploy
 
@@ -90,18 +96,18 @@ Your `index.html` needs to know where your proxy server lives.
 
 ### Step 6 — Find the fetch URL in index.html
 
-Open `index.html` and find this line (near the bottom, in the JavaScript section):
+Open `index.html` and find this line (at the top of the JavaScript section):
 
 ```javascript
-const response = await fetch('YOUR_RENDER_URL/analyze', {
+const PROXY_URL = 'https://climate-equity-simulator.onrender.com/analyze';
 ```
 
 ### Step 7 — Replace with your Render URL
 
-Swap in your actual Render URL:
+If your Render URL is different, swap it in:
 
 ```javascript
-const response = await fetch('https://climate-equity-simulator.onrender.com/analyze', {
+const PROXY_URL = 'https://YOUR-SERVICE.onrender.com/analyze';
 ```
 
 Save the file and commit the change to your repo:
@@ -180,7 +186,7 @@ npx serve .
 
 Then open `http://localhost:8080` in your browser.
 
-> Make sure the fetch URL in `index.html` points to `http://localhost:3000/analyze` when running locally. Switch it back before pushing to GitHub.
+> Make sure `PROXY_URL` in `index.html` points to `http://localhost:3000/analyze` when running locally (serve the page from `http://localhost:8000`). Switch it back before pushing to GitHub.
 
 -----
 
@@ -189,7 +195,7 @@ Then open `http://localhost:8080` in your browser.
 ### “Failed to fetch” or network error in browser
 
 - Check that your Render service is running (visit the Render dashboard)
-- Confirm the fetch URL in `index.html` exactly matches your Render URL (no trailing slash)
+- Confirm `PROXY_URL` in `index.html` exactly matches your Render URL (no trailing slash)
 - Check browser console (F12) for the specific error
 
 ### Render returns 500 error
@@ -240,7 +246,7 @@ Open an [Issue](../../issues) or PR if you build a city-specific variant — I�
 - [ ] Render Web Service created and deployed
 - [ ] `ANTHROPIC_API_KEY` set as environment variable in Render
 - [ ] Render health check returns `{"status": "...proxy is running."}`
-- [ ] `index.html` fetch URL updated to Render URL
+- [ ] `PROXY_URL` in `index.html` matches your Render URL
 - [ ] Changes committed and pushed to GitHub
 - [ ] GitHub Pages enabled on main branch
 - [ ] End-to-end test completed with sample policy text

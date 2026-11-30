@@ -1,108 +1,94 @@
-
 const express = require('express');
 const cors = require('cors');
+const {
+  validateRequest, buildSystemPrompt, buildUserPrompt,
+  parseModelJson, createRateLimiter,
+} = require('./lib/analysis');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+const limiter = createRateLimiter({
+  perIpPerHour: Number(process.env.RATE_LIMIT_PER_HOUR) || 10,
+  globalPerDay: Number(process.env.RATE_LIMIT_PER_DAY) || 300,
+});
 
-// ── MIDDLEWARE ──
+// Render sits behind one proxy hop; this makes req.ip the visitor's address.
+app.set('trust proxy', 1);
+
+// CORS only stops other websites' browsers. The real protection is below:
+// the server builds the prompt itself and rate-limits every caller.
 app.use(cors({
-  origin: ['https://meyeringn.github.io', 'http://localhost'],
+  origin: ['https://meyeringn.github.io', 'http://localhost:8000', 'http://localhost:3000'],
   methods: ['GET', 'POST'],
 }));
+app.use(express.json({ limit: '32kb' }));
 
-app.use(express.json());
-
-// ── HEALTH CHECK ──
-// Render uses this to confirm your server is alive
 app.get('/', (req, res) => {
-res.json({ status: 'Climate Equity Policy Simulator proxy is running.' });
+  res.json({ status: 'Climate Equity Policy Simulator proxy is running.' });
 });
 
-// ── PROXY ENDPOINT ──
-// Your index.html will POST policy data here
-// This server adds the secret API key and forwards to Anthropic
+// The browser sends only the policy text and three dropdown choices.
+// It can no longer send its own system prompt or messages.
 app.post('/analyze', async (req, res) => {
+  const input = validateRequest(req.body);
+  if (!input.ok) return res.status(400).json({ error: input.error });
 
-// Make sure there's actually a message to send
-if (!req.body || !req.body.messages) {
-return res.status(400).json({ error: 'No messages provided.' });
-}
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return res.status(500).json({ error: 'API key not configured on server.' });
 
-// Make sure the API key exists in Render's environment
-const apiKey = process.env.ANTHROPIC_API_KEY;
-if (!apiKey) {
-return res.status(500).json({ error: 'API key not configured on server.' });
-}
+  const gate = limiter(req.ip);
+  if (!gate.allowed) {
+    res.set('Retry-After', String(gate.retryAfterSec));
+    const msg = gate.reason === 'daily'
+      ? 'The tool has reached its daily analysis limit. Please try again tomorrow.'
+      : 'You have run several analyses in the last hour. Please wait a bit and try again.';
+    return res.status(429).json({ error: msg });
+  }
 
-try {
-// Forward the request to Anthropic with your hidden key
-const response = await fetch('https://api.anthropic.com/v1/messages', {
-method: 'POST',
-headers: {
-'Content-Type': 'application/json',
-'x-api-key': apiKey,
-'anthropic-version': '2023-06-01',
-},
-body: JSON.stringify({
-model: 'claude-sonnet-4-20250514',
-max_tokens: 1500,
-system: req.body.system,
-messages: req.body.messages,
-}),
+  try {
+    const response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: MODEL,
+        max_tokens: 2000,
+        system: buildSystemPrompt(),
+        messages: [{ role: 'user', content: buildUserPrompt(input.value) }],
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      console.error('Anthropic error', response.status, err.error?.message);
+      return res.status(502).json({ error: 'The analysis service returned an error. Please try again.' });
+    }
+
+    const data = await response.json();
+    const text = (data.content || []).map(b => b.text || '').join('');
+    let result;
+    try {
+      result = parseModelJson(text);
+    } catch {
+      return res.status(502).json({ error: 'Could not read the analysis. Please try again, or shorten the policy description.' });
+    }
+    res.json({ result });
+  } catch (err) {
+    console.error('Proxy error:', err);
+    res.status(500).json({ error: 'Server error. Please try again.' });
+  }
 });
 
-// If Anthropic returns an error, pass it back clearly
-if (!response.ok) {
-const err = await response.json();
-return res.status(response.status).json({ error: err.error?.message || 'Anthropic API error.' });
+// The old /memo endpoint was removed: nothing in the current repos calls it,
+// and it forwarded any messages to Claude on this server's API key.
+
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`Proxy server running on port ${PORT} (model: ${MODEL})`));
 }
 
-// Send the result back to the browser
-const data = await response.json();
-res.json(data);
-
-} catch (err) {
-console.error('Proxy error:', err);
-res.status(500).json({ error: 'Server error. Please try again.' });
-}
-});
-
-// ── START SERVER ──
-// ── PHILLY CLIMATE STORY MEMO ENDPOINT ──
-app.post('/memo', async (req, res) => {
-if (!req.body || !req.body.messages) {
-return res.status(400).json({ error: 'No messages provided.' });
-}
-const apiKey = process.env.ANTHROPIC_API_KEY;
-if (!apiKey) {
-return res.status(500).json({ error: 'API key not configured.' });
-}
-try {
-const response = await fetch('https://api.anthropic.com/v1/messages', {
-method: 'POST',
-headers: {
-'Content-Type': 'application/json',
-'x-api-key': apiKey,
-'anthropic-version': '2023-06-01',
-},
-body: JSON.stringify({
-model: 'claude-sonnet-4-20250514',
-max_tokens: 1000,
-messages: req.body.messages,
-}),
-});
-if (!response.ok) {
-const err = await response.json();
-return res.status(response.status).json({ error: err.error?.message || 'Anthropic API error.' });
-}
-const data = await response.json();
-res.json(data);
-} catch (err) {
-res.status(500).json({ error: 'Server error.' });
-}
-});
-
-app.listen(PORT, () => {
-console.log(`Proxy server running on port ${PORT}`);
-});
+module.exports = app;
