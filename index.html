@@ -694,6 +694,8 @@
     ];
 
     // ── ANALYSIS ──
+    // The browser sends only the policy and dropdown choices. The proxy builds
+    // the prompt, holds the API key, and returns cleaned-up JSON.
     async function runAnalysis() {
       const policy    = document.getElementById('policyInput').value.trim();
       const area      = document.getElementById('neighborhoodSelect').value;
@@ -704,108 +706,43 @@
         showError('Please describe a policy proposal before analyzing.');
         return;
       }
-      if (!apiKey) {
-        showError('Please enter your Anthropic API key above to run live analysis.');
-        return;
-      }
 
       setLoading(true);
       hideError();
       document.getElementById('results').classList.remove('visible');
 
-      const systemPrompt = buildSystemPrompt();
-      const userPrompt   = buildUserPrompt(policy, area, pType, scale);
-
       try {
-        const response = await fetch('https://api.anthropic.com/v1/messages', {
+        const response = await fetch(PROXY_URL, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-            'anthropic-dangerous-direct-browser-access': 'true',
-          },
-          body: JSON.stringify({
-            model: 'claude-sonnet-4-20250514',
-            max_tokens: 1500,
-            system: systemPrompt,
-            messages: [{ role: 'user', content: userPrompt }],
-          }),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ policy, area, policyType: pType, scale }),
         });
 
+        const data = await response.json().catch(() => ({}));
         if (!response.ok) {
-          const err = await response.json();
-          throw new Error(err.error?.message || `API error ${response.status}`);
+          throw new Error(data.error || `Server error ${response.status}`);
         }
-
-        const data = await response.json();
-        const text = data.content.map(b => b.text || '').join('');
-        const parsed = parseResult(text);
-        renderResults(parsed);
+        renderResults(data.result || {});
 
       } catch (err) {
-        showError(`Analysis failed: ${err.message}`);
+        const msg = err instanceof TypeError
+          ? 'Could not reach the analysis server. It may be waking up — please wait 30 seconds and try again.'
+          : err.message;
+        showError(`Analysis failed: ${msg}`);
       } finally {
         setLoading(false);
       }
     }
 
-    // ── PROMPTS ──
-    function buildSystemPrompt() {
-      return `You are a climate equity policy analyst specializing in Philadelphia, Pennsylvania.
-You evaluate climate and sustainability policy proposals through five equity lenses:
-1. Disability Access — Does the policy improve or risk worsening access for Disabled people? Consider mobility, sensory, cognitive access, ADA compliance, curb cuts, transit stop accessibility, cooling center proximity.
-2. Transit Equity — Does it improve SEPTA access or transit alternatives for transit-dependent residents? Consider low-income riders, car-free households, SEPTA coverage gaps.
-3. Heat Vulnerability — Does it reduce heat risk for vulnerable populations? Consider heat island effect, green cover, cooling access, outdoor workers, elderly residents.
-4. Environmental Justice — Does it address disproportionate environmental burdens on low-income and communities of color? Consider EPA EJScreen data, proximity to pollution sources, historical disinvestment.
-5. Community Benefit — Does it create tangible, lasting benefit for existing residents? Consider anti-displacement, jobs, health outcomes, community control.
-
-Philadelphia-specific context you must use:
-- SEPTA serves ~300K daily riders; transit deserts exist in parts of Northeast Philly, Southwest Philly, and parts of West Philadelphia
-- Philadelphia has one of the highest poverty rates of any major US city (~23%)
-- Heat mortality risk is concentrated in North and West Philadelphia where tree canopy is lowest
-- Philadelphia's Disabled population is approximately 14% of residents; SEPTA's elevator/escalator reliability is a documented barrier
-- Environmental justice communities include Kensington, Fairhill, Point Breeze, Grays Ferry, and parts of North Philly near the former PES refinery site
-
-IMPORTANT: Always respond with valid JSON only. No prose before or after. No markdown code fences. Return this exact structure:
-{
-  "overall_score": <integer 0-100>,
-  "summary_title": "<5-8 word verdict>",
-  "summary_text": "<2 sentence overall assessment>",
-  "categories": {
-    "disability":  { "score": <0-100>, "note": "<1-2 sentences>" },
-    "transit":     { "score": <0-100>, "note": "<1-2 sentences>" },
-    "heat":        { "score": <0-100>, "note": "<1-2 sentences>" },
-    "envjustice":  { "score": <0-100>, "note": "<1-2 sentences>" },
-    "community":   { "score": <0-100>, "note": "<1-2 sentences>" }
-  },
-  "brief": ["<paragraph 1>", "<paragraph 2>", "<paragraph 3>"],
-  "flags": [
-    { "type": "good|warn|alert", "title": "<flag title>", "detail": "<1-2 sentences>" }
-  ]
-}`;
+    // Everything the AI returns is treated as text, never as HTML.
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
     }
-
-    function buildUserPrompt(policy, area, pType, scale) {
-      let context = '';
-      if (area)  context += `\nNeighborhood/Area: ${area}`;
-      if (pType) context += `\nPolicy Type: ${pType}`;
-      if (scale) context += `\nScale: ${scale}`;
-      return `Please analyze this climate policy proposal for equity:
-
-"${policy}"${context}
-
-Return your equity analysis as JSON only.`;
-    }
-
-    // ── PARSE RESULT ──
-    function parseResult(text) {
-      try {
-        const clean = text.replace(/```json|```/g, '').trim();
-        return JSON.parse(clean);
-      } catch {
-        throw new Error('Could not parse AI response. The analysis may have been too long — try a shorter policy description.');
-      }
+    function num(v) {
+      const n = Math.round(Number(v));
+      return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
     }
 
     // ── RENDER RESULTS ──
@@ -817,7 +754,7 @@ Return your equity analysis as JSON only.`;
 
       // Color the circle
       const circle = document.getElementById('scoreCircle');
-      const s = data.overall_score ?? 0;
+      const s = num(data.overall_score);
       circle.style.borderColor = s >= 70 ? 'var(--green-lit)' : s >= 40 ? 'var(--yellow)' : 'var(--red)';
 
       // Categories
@@ -825,7 +762,7 @@ Return your equity analysis as JSON only.`;
       grid.innerHTML = '';
       CATEGORIES.forEach(cat => {
         const catData = data.categories?.[cat.key] ?? { score: 0, note: '' };
-        const score = catData.score ?? 0;
+        const score = num(catData.score);
         const tier  = score >= 70 ? 'high' : score >= 40 ? 'mid' : 'low';
         grid.innerHTML += `
           <div class="cat-card score-${tier}">
@@ -836,29 +773,30 @@ Return your equity analysis as JSON only.`;
             <div class="cat-bar-track">
               <div class="cat-bar-fill" style="width:${score}%"></div>
             </div>
-            <p class="cat-note">${catData.note ?? ''}</p>
+            <p class="cat-note">${esc(catData.note)}</p>
           </div>`;
       });
 
       // Brief
       const briefEl = document.getElementById('equityBriefText');
       if (Array.isArray(data.brief)) {
-        briefEl.innerHTML = data.brief.map(p => `<p>${p}</p>`).join('');
+        briefEl.innerHTML = data.brief.map(p => `<p>${esc(p)}</p>`).join('');
       } else {
-        briefEl.innerHTML = `<p>${data.brief ?? ''}</p>`;
+        briefEl.innerHTML = `<p>${esc(data.brief)}</p>`;
       }
 
       // Flags
       const flagsEl = document.getElementById('flagsList');
       if (Array.isArray(data.flags) && data.flags.length) {
         flagsEl.innerHTML = data.flags.map(f => {
-          const icon = f.type === 'good' ? '✓' : f.type === 'alert' ? '!' : '⚠';
+          const type = ['good', 'warn', 'alert'].includes(f.type) ? f.type : 'warn';
+          const icon = type === 'good' ? '✓' : type === 'alert' ? '!' : '⚠';
           return `
             <div class="flag-item">
-              <div class="flag-icon ${f.type}">${icon}</div>
+              <div class="flag-icon ${type}">${icon}</div>
               <div class="flag-content">
-                <strong>${f.title ?? ''}</strong>
-                <span>${f.detail ?? ''}</span>
+                <strong>${esc(f.title)}</strong>
+                <span>${esc(f.detail)}</span>
               </div>
             </div>`;
         }).join('');
